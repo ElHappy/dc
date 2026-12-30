@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Uso: dc [<subcomando>] [<proyecto>] [args...]
+
+Atajo de 'docker compose' para cualquier proyecto.
+  Sin subcomando hace 'up -d'. Cualquier otro se pasa tal cual a docker compose.
+  Sin <proyecto> usa el proyecto donde estas parado.
+
+El proyecto debe tener:
+  docker/docker-compose.yml  (o compose.yaml / docker-compose.yml en la raiz)
+  .env                       opcional
+  .dc                        opcional; una linea por perfil (la 1a es la default):
+                             nombre[,alias...] [VARIABLE=valor ...]
+
+Variables:
+  DC_ROOT  Carpeta donde buscar proyectos por nombre (def. ~/www)
+USAGE
+}
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+
+subcmd="${1:-up}"
+if [[ $# -gt 0 ]]; then shift; fi
+
+# Subcomandos globales: no necesitan proyecto
+case "$subcmd" in ls|version) exec docker compose "$subcmd" "$@" ;; esac
+
+compose_of() {
+  local f
+  for f in docker/docker-compose.yml compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+    if [[ -f "$1/$f" ]]; then echo "$1/$f"; return; fi
+  done
+  return 1
+}
+
+# La misma carpeta en el repo principal (ella misma si no es un worktree)
+main_of() {
+  local m prefix
+  m="$(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')" || true
+  if [[ -z "$m" ]]; then echo "$1"; return; fi
+  prefix="$(git -C "$1" rev-parse --show-prefix)"
+  prefix="${prefix%/}"
+  echo "$m${prefix:+/$prefix}"
+}
+
+env_of() {
+  local f="$1/.env"
+  [[ -f "$f" ]] || f="$(main_of "$1")/.env"
+  if [[ -f "$f" ]]; then echo "$f"; fi
+}
+
+# Exporta las variables del perfil cargado en 'profile'
+export_profile() {
+  local kv
+  for kv in "${profile[@]:1}"; do
+    if [[ ! "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      echo "dc: en .dc se esperaba VARIABLE=valor y hay: $kv" >&2
+      return 1
+    fi
+    case "${kv%%=*}" in
+      PATH|HOME|XDG_*|LD_*|BASH_ENV|DOCKER_*) echo "dc: .dc no puede definir ${kv%%=*}" >&2; return 1 ;;
+    esac
+    export "${kv?}"
+  done
+}
+
+# Busca en el .dc $1 el perfil $2 (vacio = el primero); lo deja en 'profile'.
+# El archivo se lee como texto, nunca se ejecuta.
+find_profile() {
+  profile=()
+  [[ -f "$1" ]] || return 1
+  local line fields
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    read -r -a fields <<<"${line%$'\r'}" || true
+    if [[ ${#fields[@]} -eq 0 || "${fields[0]}" == \#* ]]; then continue; fi
+    if [[ -z "$2" || ",${fields[0]}," == *",$2,"* ]]; then
+      profile=("${fields[@]}")
+      return 0
+    fi
+  done < "$1"
+  return 1
+}
+
+# Sube desde donde estas hasta la carpeta con compose, sin salir del repo git
+root_of() {
+  local d top
+  d="$(pwd -P)"
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" || top=""
+  while [[ -n "$d" ]]; do
+    if [[ "${d##*/}" == docker && -f "$d/docker-compose.yml" ]]; then echo "${d%/*}"; return; fi
+    if compose_of "$d" >/dev/null; then echo "$d"; return; fi
+    if [[ "$d" == "$top" ]]; then break; fi
+    d="${d%/*}"
+  done
+  echo "${top:-$PWD}"
+}
+
+here="$(root_of)"
+main="$(main_of "$here")"
+# Un worktree sin .dc propio (p. ej. no versionado) usa el del repo principal
+config="$here/.dc"
+[[ -f "$config" ]] || config="$main/.dc"
+in_project=""
+if compose_of "$here" >/dev/null; then in_project=1; fi
+
+want="${1:-}"
+[[ "$want" == -* || "$want" == *,* ]] && want=""
+dir="" profile=()
+
+is_service() {
+  local dir services env_file args=()
+  dir="$(dirname "$(compose_of "$here")")"
+  env_file="$(env_of "$here")"
+  if [[ -n "$env_file" ]]; then args=(--env-file "$env_file"); fi
+  if ! services="$(
+    if find_profile "$config" ""; then export_profile || exit 1; fi
+    cd "$dir" && docker compose ${args[@]+"${args[@]}"} --profile '*' config --services 2>/dev/null
+  )"; then
+    echo "dc: '$1' es otro proyecto, pero no pude leer los servicios de $dir para descartar que sea un servicio" >&2
+    exit 1
+  fi
+  grep -qxF -- "$1" <<<"$services"
+}
+
+# 1. perfil del proyecto actual
+if [[ -n "$want" && -n "$in_project" ]] && find_profile "$config" "$want"; then
+  dir="$here"; shift
+# 2. perfil de otro proyecto dentro de DC_ROOT (gana el primero en orden alfabetico)
+elif [[ -n "$want" ]]; then
+  for f in "${DC_ROOT:-$HOME/www}"/*/.dc; do
+    if find_profile "$f" "$want"; then
+      if [[ -n "$in_project" ]] && is_service "$want"; then break; fi
+      dir="${f%/.dc}"; shift; break
+    fi
+  done
+fi
+
+# 3. sin nombre: el proyecto actual
+if [[ -z "$dir" ]]; then
+  if [[ -z "$in_project" ]]; then
+    if [[ -n "$want" ]]; then
+      echo "dc: no hay ningun perfil '$want' en ${DC_ROOT:-$HOME/www}/*/.dc" >&2
+      exit 1
+    fi
+    echo "dc: no estas en un proyecto; usa: dc $subcmd <proyecto> (ver dc --help)" >&2
+    exit 1
+  fi
+  dir="$here"
+  find_profile "$config" "" || profile=("$(basename "$main")")
+fi
+
+compose="$(compose_of "$dir")" || { echo "dc: no hay docker compose en $dir" >&2; exit 1; }
+
+# docker compose solo admite minusculas, numeros, '-' y '_'
+name="$(printf '%s' "${profile[0]%%,*}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '_')"
+name="${name#"${name%%[a-z0-9]*}"}"
+
+export_profile
+
+args=(-p "$name")
+env_file="$(env_of "$dir")"
+if [[ -n "$env_file" ]]; then args+=(--env-file "$env_file"); fi
+args+=("$subcmd")
+if [[ "$subcmd" == "up" ]]; then args+=(-d); fi
+cd "$(dirname "$compose")"
+exec docker compose "${args[@]}" "$@"

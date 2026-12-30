@@ -1,0 +1,21 @@
+# Ejemplo: cambia los servicios por los de tu proyecto.
+# Las rutas son relativas a esta carpeta: '..' es la raiz del proyecto.
+# Los ':-' son valores por defecto, asi funciona tambien sin .env ni .dc.
+services:
+  postgres:
+    image: postgres:17
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+
+# Sin 'name:', cada perfil de .dc tiene su propio volumen
+volumes:
+  pgdata:

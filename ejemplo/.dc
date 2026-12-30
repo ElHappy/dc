@@ -1,0 +1,3 @@
+# nombre[,alias...]  [VARIABLE=valor ...]   (la primera linea es la default)
+miapp,app   DB_PORT=5432 REDIS_PORT=6379
+miapp-test  DB_PORT=5433 REDIS_PORT=6380
